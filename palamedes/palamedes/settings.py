@@ -159,6 +159,8 @@ MEDIA_URL = '/media/'
 
 STRIPE_PUBLIC_KEY = 'pk_test_51Sn9SdC9aeKFAcVNlNXjCbCAjqMAhW4PPt96tc3b6fRwl7X0y2NcTnjql5zldB7FjvTHFp98NBrNmMxH1SFxvNKF00XaZngjLJ'
 STRIPE_SECRET_KEY = os.environ.get('STRIPE_SECRET_KEY', '')
+# The webhook's signing secret (whsec_...). Until it is set, the webhook refuses every call.
+STRIPE_WEBHOOK_SECRET = os.environ.get('STRIPE_WEBHOOK_SECRET', '')
 
 # AWS S3 SETTINGS
 AWS_ACCESS_KEY_ID = os.getenv('AWS_ACCESS_KEY_ID')
