@@ -502,7 +502,8 @@ def payment_success(request):
         return redirect('dues_dashboard')
 
     # Only the member who started the checkout can use the link.
-    metadata = session.metadata or {}
+    # Stripe's metadata object has no .get(), so turn it into a plain dict.
+    metadata = session.metadata.to_dict() if session.metadata else {}
     if str(metadata.get('user_id')) != str(request.user.id):
         messages.error(request, "This payment belongs to a different account.")
         return redirect('dashboard')

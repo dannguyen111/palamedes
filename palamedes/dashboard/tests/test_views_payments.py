@@ -2,6 +2,7 @@ from datetime import date
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
+import stripe
 from django.test import TestCase
 from django.urls import reverse
 
@@ -347,11 +348,21 @@ class PaymentSuccessViewTests(TestCase):
         self.assertTrue(any("problem verifying your payment" in str(m) for m in messages))
 
     def paid_session(self, user=None, **metadata):
-        """A mocked Stripe Checkout Session that Stripe reports as paid and
-        that was started by `user` (self.user by default)."""
+        """A Stripe Checkout Session that Stripe reports as paid and that was
+        started by `user` (self.user by default). It is a real Stripe object,
+        not a mock, because its metadata doesn't behave like a dict."""
         amount_total = metadata.pop("amount_total", 10000)
         metadata.setdefault("user_id", str((user or self.user).id))
-        return MagicMock(payment_status="paid", amount_total=amount_total, metadata=metadata)
+        return stripe.checkout.Session.construct_from(
+            {
+                "id": "cs_test",
+                "object": "checkout.session",
+                "payment_status": "paid",
+                "amount_total": amount_total,
+                "metadata": metadata,
+            },
+            "sk_test_fake",
+        )
 
     @patch("dashboard.views.stripe.checkout.Session.retrieve")
     def test_bulk_payment_marks_owned_dues_paid_and_keeps_amounts(self, mock_retrieve):
