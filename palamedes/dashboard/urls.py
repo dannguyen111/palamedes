@@ -16,6 +16,7 @@ urlpatterns = [
     path('dues/brothers_due/<int:pk>/', views.dues_member, name='brothers_due'),
     path('dues/manage/', views.manage_dues_creation, name='manage_dues_creation'),
     path('dues/payment_success/', views.payment_success, name='payment_success'),
+    path('dues/stripe-webhook/', views.stripe_webhook, name='stripe_webhook'),
     path('dues/checkout/<int:pk>/', views.process_payment, name='create_checkout_session'),
     path('dues/create_bulk_checkout_session/', views.create_bulk_checkout_session, name='create_bulk_checkout_session'),
     path('dues/payment_page/<int:pk>/', views.payment_page, name='payment_page'), 

@@ -1,3 +1,5 @@
+import logging
+
 from django.shortcuts import render, redirect, get_object_or_404
 import stripe
 from decimal import Decimal
@@ -5,6 +7,7 @@ from django.conf import settings
 from django.urls import reverse
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from django.db import transaction
 from django.db.models import Sum, Q
@@ -12,7 +15,9 @@ from django.db.models.functions import Coalesce
 from .models import HousePoint, Due, Task, Announcement, ProcessedStripeSession
 from .forms import NMPointRequestForm, ActivePointRequestForm, DirectPointAssignmentForm, SingleDueForm, BulkDueForm, BulkPointForm
 from users.models import CustomUser
-from django.http import JsonResponse
+from django.http import Http404, HttpResponse, JsonResponse
+
+logger = logging.getLogger(__name__)
 
 @login_required
 def dashboard(request):
@@ -388,8 +393,7 @@ def payment_page(request, pk):
     due = get_object_or_404(Due, pk = pk, assigned_to = request.user)
 
     context = {
-        'due' : due, 
-        'stripe_api_key' : stripe.api_key
+        'due' : due,
     }
 
     return render(request, 'dashboard/payment_page.html', context)
@@ -482,6 +486,90 @@ def process_payment(request, pk):
 
     return redirect('dashboard')
 
+def apply_paid_session(session, metadata, user):
+    """Apply a paid Checkout Session to the dues it was for, once.
+
+    Both the success page and the Stripe webhook call this, in either order
+    and possibly at the same time. Returns the receipt page's context.
+    """
+    amount_paid = Decimal(session.amount_total) / Decimal(100)
+
+    with transaction.atomic():
+        # session_id is unique, so only the first call applies the payment.
+        # Any later one just gets the receipt.
+        _, first_time = ProcessedStripeSession.objects.get_or_create(
+            session_id=session.id,
+            defaults={'user': user, 'amount': amount_paid},
+        )
+
+        if metadata.get('payment_type') == 'bulk_payment':
+            due_ids = [i for i in metadata.get('due_ids_str', '').split(',') if i.isdigit()]
+            dues_paid = list(
+                Due.objects.select_for_update().filter(pk__in=due_ids, assigned_to=user)
+            )
+            if first_time:
+                for due in dues_paid:
+                    # Keep the amount so history shows what was paid.
+                    due.is_paid = True
+                    due.save(update_fields=['is_paid'])
+            return {'dues': dues_paid}
+
+        due = get_object_or_404(
+            Due.objects.select_for_update(),
+            pk=metadata.get('due_id'),
+            assigned_to=user,
+        )
+        if first_time:
+            due.amount -= amount_paid
+            if due.amount <= 0:
+                due.is_paid = True
+            due.save()
+
+    return {'due': due, 'amount_paid': amount_paid}
+
+@csrf_exempt
+@require_POST
+def stripe_webhook(request):
+    """Stripe calls this when a checkout is paid, so the payment is recorded
+    even if the member never comes back to the success page."""
+    if not settings.STRIPE_WEBHOOK_SECRET:
+        # Without the secret anyone could fake a payment, so accept nothing.
+        logger.error("Stripe webhook called but STRIPE_WEBHOOK_SECRET is not set.")
+        return HttpResponse(status=503)
+
+    try:
+        event = stripe.Webhook.construct_event(
+            request.body,
+            request.headers.get('Stripe-Signature', ''),
+            settings.STRIPE_WEBHOOK_SECRET,
+        )
+    except (ValueError, stripe.SignatureVerificationError):
+        return HttpResponse(status=400)
+
+    # Some payment methods finish later. Those arrive as "completed" but
+    # unpaid, then as "async_payment_succeeded" once the money is in.
+    if event.type not in ('checkout.session.completed', 'checkout.session.async_payment_succeeded'):
+        return HttpResponse(status=200)
+
+    session = event.data.object
+    metadata = session.metadata.to_dict() if session.metadata else {}
+    if session.payment_status != 'paid' or metadata.get('payment_type') not in ('single', 'bulk_payment'):
+        return HttpResponse(status=200)
+
+    # Asking Stripe to retry won't bring back a deleted member or charge, so
+    # these are logged for someone to look at.
+    user = CustomUser.objects.filter(pk=metadata.get('user_id')).first()
+    if user is None:
+        logger.error("Stripe session %s was paid by a member who no longer exists.", session.id)
+        return HttpResponse(status=200)
+    try:
+        context = apply_paid_session(session, metadata, user)
+    except Http404:
+        context = {}
+    if not (context.get('due') or context.get('dues')):
+        logger.error("Stripe session %s was paid but its charge no longer exists.", session.id)
+    return HttpResponse(status=200)
+
 @login_required
 def payment_success(request):
     session_id = request.GET.get('session_id')
@@ -502,48 +590,13 @@ def payment_success(request):
         return redirect('dues_dashboard')
 
     # Only the member who started the checkout can use the link.
-    metadata = session.metadata or {}
+    # Stripe's metadata object has no .get(), so turn it into a plain dict.
+    metadata = session.metadata.to_dict() if session.metadata else {}
     if str(metadata.get('user_id')) != str(request.user.id):
         messages.error(request, "This payment belongs to a different account.")
         return redirect('dashboard')
 
-    amount_paid = Decimal(session.amount_total) / Decimal(100)
-
-    with transaction.atomic():
-        # session_id is unique, so only the first visit applies the payment.
-        # Revisiting the link (any browser, any device) just shows the receipt.
-        _, first_visit = ProcessedStripeSession.objects.get_or_create(
-            session_id=session_id,
-            defaults={'user': request.user, 'amount': amount_paid},
-        )
-
-        if metadata.get('payment_type') == 'bulk_payment':
-            due_ids = [i for i in metadata.get('due_ids_str', '').split(',') if i.isdigit()]
-            dues_paid = list(
-                Due.objects.select_for_update().filter(pk__in=due_ids, assigned_to=request.user)
-            )
-            if first_visit:
-                for due in dues_paid:
-                    # Keep the amount so history shows what was paid.
-                    due.is_paid = True
-                    due.save(update_fields=['is_paid'])
-            return render(request, 'dashboard/successful_payment.html', {'dues': dues_paid})
-
-        due = get_object_or_404(
-            Due.objects.select_for_update(),
-            pk=metadata.get('due_id'),
-            assigned_to=request.user,
-        )
-        if first_visit:
-            due.amount -= amount_paid
-            if due.amount <= 0:
-                due.is_paid = True
-            due.save()
-
-    context = {
-        'due': due,
-        'amount_paid': amount_paid,
-    }
+    context = apply_paid_session(session, metadata, request.user)
     return render(request, 'dashboard/successful_payment.html', context)
 
 @login_required

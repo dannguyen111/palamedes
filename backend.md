@@ -97,13 +97,17 @@ as outstanding.
 
 **Fix.** This is the standard Stripe pattern and worth learning properly:
 
-- [ ] Add a webhook endpoint (e.g. `/dashboard/dues/stripe-webhook/`)
-- [ ] Exempt it from CSRF (`@csrf_exempt`) — Stripe cannot send your token
-- [ ] Verify the signature with `stripe.Webhook.construct_event(...)` against a
+- [x] Add a webhook endpoint (`/dashboard/dues/stripe-webhook/`)
+- [x] Exempt it from CSRF (`@csrf_exempt`) — Stripe cannot send your token
+- [x] Verify the signature with `stripe.Webhook.construct_event(...)` against a
       `STRIPE_WEBHOOK_SECRET` read from the environment. **Never** trust the
       request body without this — anyone can POST to that URL
-- [ ] Handle `checkout.session.completed` and do the fulfilment there
-- [ ] Reduce the success page to display only; it must not mutate anything
+- [x] Handle `checkout.session.completed` and do the fulfilment there
+- [ ] Register the endpoint in the Stripe dashboard and set
+      `STRIPE_WEBHOOK_SECRET` on the server. It refuses every call until then
+- [ ] Reduce the success page to display only; it must not mutate anything.
+      Do this after the webhook is live: until then the page is what records
+      payments. Both can run safely, a session is only counted once
 - [ ] Test locally with the Stripe CLI: `stripe listen --forward-to localhost:8000/...`
 
 ---
@@ -428,7 +432,7 @@ Use `unittest.mock.patch` on the `stripe` calls so tests never hit the network.
       `STRIPE_SECRET_KEY` does — otherwise test keys ship to production
 - [ ] `SECRET_KEY` falls back to `'default-insecure-key-for-dev'` (line 26).
       Fine locally; make it raise when `DEBUG=False`
-- [ ] Add `STRIPE_WEBHOOK_SECRET` for item 3
+- [x] Add `STRIPE_WEBHOOK_SECRET` for item 3
 - [ ] `STATIC_ROOT` (`palamedes/staticfiles/`) is **not** in `.gitignore` —
       add it before the first `collectstatic` on a real deploy
 - [ ] Run `manage.py check --deploy` and work through what it reports

@@ -1,8 +1,13 @@
+import hashlib
+import hmac
+import json
+import time
 from datetime import date
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
-from django.test import TestCase
+import stripe
+from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
 from dashboard.models import Due, ProcessedStripeSession
@@ -30,6 +35,13 @@ class PaymentPageViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTemplateUsed(response, "dashboard/payment_page.html")
         self.assertEqual(response.context["due"], self.due)
+
+    def test_secret_key_is_not_given_to_the_page(self):
+        self.client.force_login(self.user)
+        with patch("dashboard.views.stripe.api_key", "sk_test_do_not_show"):
+            response = self.client.get(reverse("payment_page", kwargs={"pk": self.due.pk}))
+        for context in response.context:
+            self.assertNotIn("sk_test_do_not_show", map(str, context.flatten().values()))
 
     def test_non_owner_gets_404(self):
         other_user = make_user(chapter=self.chapter)
@@ -347,11 +359,22 @@ class PaymentSuccessViewTests(TestCase):
         self.assertTrue(any("problem verifying your payment" in str(m) for m in messages))
 
     def paid_session(self, user=None, **metadata):
-        """A mocked Stripe Checkout Session that Stripe reports as paid and
-        that was started by `user` (self.user by default)."""
+        """A Stripe Checkout Session that Stripe reports as paid and that was
+        started by `user` (self.user by default). It is a real Stripe object,
+        not a mock, because its metadata doesn't behave like a dict."""
         amount_total = metadata.pop("amount_total", 10000)
+        session_id = metadata.pop("session_id", "cs_test")
         metadata.setdefault("user_id", str((user or self.user).id))
-        return MagicMock(payment_status="paid", amount_total=amount_total, metadata=metadata)
+        return stripe.checkout.Session.construct_from(
+            {
+                "id": session_id,
+                "object": "checkout.session",
+                "payment_status": "paid",
+                "amount_total": amount_total,
+                "metadata": metadata,
+            },
+            "sk_test_fake",
+        )
 
     @patch("dashboard.views.stripe.checkout.Session.retrieve")
     def test_bulk_payment_marks_owned_dues_paid_and_keeps_amounts(self, mock_retrieve):
@@ -425,6 +448,7 @@ class PaymentSuccessViewTests(TestCase):
     def test_replayed_session_id_does_not_mutate_due_again(self, mock_retrieve):
         mock_retrieve.return_value = self.paid_session(
             payment_type="single", due_id=str(self.due.pk), amount_total=4000,
+            session_id="sess_replay",
         )
         self.client.get(reverse("payment_success"), {"session_id": "sess_replay"})
         self.due.refresh_from_db()
@@ -446,6 +470,7 @@ class PaymentSuccessViewTests(TestCase):
     def test_replayed_bulk_session_is_recorded_once(self, mock_retrieve):
         mock_retrieve.return_value = self.paid_session(
             payment_type="bulk_payment", due_ids_str=str(self.due.pk),
+            session_id="sess_bulk_replay",
         )
         self.client.get(reverse("payment_success"), {"session_id": "sess_bulk_replay"})
         self.client.get(reverse("payment_success"), {"session_id": "sess_bulk_replay"})
@@ -503,3 +528,139 @@ class PaymentSuccessViewTests(TestCase):
         others_due.refresh_from_db()
         self.assertFalse(others_due.is_paid)
         self.assertEqual(others_due.amount, Decimal("100.00"))
+
+
+@PLAIN_STATIC_STORAGE
+@override_settings(STRIPE_WEBHOOK_SECRET="whsec_test")
+class StripeWebhookTests(TestCase):
+    """Each event is signed the way Stripe signs it, so the real signature
+    check runs. Nothing here touches the network."""
+
+    def setUp(self):
+        self.chapter, self.positions = make_chapter_with_positions()
+        self.user = make_user(chapter=self.chapter)
+        self.due = Due.objects.create(
+            title="Fall Dues", amount="100.00", due_date=date.today(),
+            assigned_to=self.user, is_paid=False,
+        )
+        # Stripe has no login and no CSRF token.
+        self.client = Client(enforce_csrf_checks=True)
+
+    def session(self, amount_total=10000, payment_status="paid", **metadata):
+        if not metadata:
+            metadata = {"payment_type": "single", "due_id": str(self.due.pk)}
+        metadata.setdefault("user_id", str(self.user.id))
+        return {
+            "id": "cs_webhook",
+            "object": "checkout.session",
+            "payment_status": payment_status,
+            "amount_total": amount_total,
+            "metadata": metadata,
+        }
+
+    def send(self, session, type="checkout.session.completed", secret="whsec_test"):
+        body = json.dumps({
+            "id": "evt_test", "object": "event", "type": type, "data": {"object": session},
+        })
+        now = int(time.time())
+        signature = hmac.new(secret.encode(), f"{now}.{body}".encode(), hashlib.sha256).hexdigest()
+        return self.client.post(
+            reverse("stripe_webhook"), body, content_type="application/json",
+            headers={"Stripe-Signature": f"t={now},v1={signature}"},
+        )
+
+    def assertDue(self, amount, is_paid, due=None):
+        due = due or self.due
+        due.refresh_from_db()
+        self.assertEqual((due.amount, due.is_paid), (Decimal(amount), is_paid))
+
+    def open_success_page(self, session):
+        browser = Client()
+        browser.force_login(self.user)
+        with patch("dashboard.views.stripe.checkout.Session.retrieve") as retrieve:
+            retrieve.return_value = stripe.checkout.Session.construct_from(session, "sk_test_fake")
+            return browser.get(reverse("payment_success"), {"session_id": session["id"]})
+
+    def test_payment_is_recorded_without_the_member_returning(self):
+        self.assertEqual(self.send(self.session()).status_code, 200)
+        self.assertDue("0.00", True)
+        processed = ProcessedStripeSession.objects.get(session_id="cs_webhook")
+        self.assertEqual((processed.user, processed.amount), (self.user, Decimal("100.00")))
+
+    def test_bulk_payment_marks_every_charge_paid(self):
+        due2 = Due.objects.create(
+            title="Spring Dues", amount="50.00", due_date=date.today(),
+            assigned_to=self.user, is_paid=False,
+        )
+        self.send(self.session(
+            amount_total=15000, payment_type="bulk_payment",
+            due_ids_str=f"{self.due.pk},{due2.pk}",
+        ))
+        self.assertDue("100.00", True)
+        self.assertDue("50.00", True, due2)
+
+    def test_repeated_delivery_counts_once(self):
+        for _ in range(2):
+            self.assertEqual(self.send(self.session(amount_total=4000)).status_code, 200)
+        self.assertDue("60.00", False)
+
+    def test_webhook_then_success_page_counts_once_and_shows_receipt(self):
+        session = self.session(amount_total=4000)
+        self.send(session)
+        response = self.open_success_page(session)
+        self.assertTemplateUsed(response, "dashboard/successful_payment.html")
+        self.assertEqual(response.context["amount_paid"], Decimal("40"))
+        self.assertDue("60.00", False)
+
+    def test_success_page_then_webhook_counts_once(self):
+        session = self.session(amount_total=4000)
+        self.open_success_page(session)
+        self.assertDue("60.00", False)
+        self.assertEqual(self.send(session).status_code, 200)
+        self.assertDue("60.00", False)
+
+    def test_slow_payment_method_is_recorded_when_the_money_arrives(self):
+        self.assertEqual(self.send(self.session(payment_status="unpaid")).status_code, 200)
+        self.assertDue("100.00", False)
+        self.send(self.session(), type="checkout.session.async_payment_succeeded")
+        self.assertDue("0.00", True)
+
+    def test_wrong_signature_is_refused(self):
+        self.assertEqual(self.send(self.session(), secret="whsec_wrong").status_code, 400)
+        self.assertDue("100.00", False)
+
+    def test_missing_signature_is_refused(self):
+        response = self.client.post(
+            reverse("stripe_webhook"), "{}", content_type="application/json"
+        )
+        self.assertEqual(response.status_code, 400)
+
+    @override_settings(STRIPE_WEBHOOK_SECRET="")
+    def test_everything_is_refused_until_the_secret_is_set(self):
+        with self.assertLogs("dashboard.views", "ERROR"):
+            response = self.send(self.session(), secret="")
+        self.assertEqual(response.status_code, 503)
+        self.assertDue("100.00", False)
+
+    def test_other_events_and_other_checkouts_are_ignored(self):
+        self.assertEqual(self.send(self.session(), type="checkout.session.expired").status_code, 200)
+        self.assertEqual(self.send(self.session(order="not dues")).status_code, 200)
+        self.assertDue("100.00", False)
+        self.assertFalse(ProcessedStripeSession.objects.exists())
+
+    def test_payment_for_a_deleted_charge_is_logged(self):
+        session = self.session()
+        self.due.delete()
+        with self.assertLogs("dashboard.views", "ERROR"):
+            self.assertEqual(self.send(session).status_code, 200)
+
+    def test_payment_by_a_deleted_member_is_logged(self):
+        with self.assertLogs("dashboard.views", "ERROR"):
+            response = self.send(self.session(
+                payment_type="single", due_id=str(self.due.pk), user_id="999999",
+            ))
+        self.assertEqual(response.status_code, 200)
+        self.assertDue("100.00", False)
+
+    def test_get_is_not_allowed(self):
+        self.assertEqual(self.client.get(reverse("stripe_webhook")).status_code, 405)
