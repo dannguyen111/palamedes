@@ -388,8 +388,7 @@ def payment_page(request, pk):
     due = get_object_or_404(Due, pk = pk, assigned_to = request.user)
 
     context = {
-        'due' : due, 
-        'stripe_api_key' : stripe.api_key
+        'due' : due,
     }
 
     return render(request, 'dashboard/payment_page.html', context)

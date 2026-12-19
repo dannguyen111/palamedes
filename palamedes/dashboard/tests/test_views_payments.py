@@ -32,6 +32,13 @@ class PaymentPageViewTests(TestCase):
         self.assertTemplateUsed(response, "dashboard/payment_page.html")
         self.assertEqual(response.context["due"], self.due)
 
+    def test_secret_key_is_not_given_to_the_page(self):
+        self.client.force_login(self.user)
+        with patch("dashboard.views.stripe.api_key", "sk_test_do_not_show"):
+            response = self.client.get(reverse("payment_page", kwargs={"pk": self.due.pk}))
+        for context in response.context:
+            self.assertNotIn("sk_test_do_not_show", map(str, context.flatten().values()))
+
     def test_non_owner_gets_404(self):
         other_user = make_user(chapter=self.chapter)
         self.client.force_login(other_user)

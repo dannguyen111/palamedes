@@ -496,7 +496,7 @@ straightforward form validation tests (required fields, valid email format).
 
 - **`payment_page(request, pk)`**: `get_object_or_404(Due, pk=pk, assigned_to=request.user)`
   (404s if the due isn't the requesting user's — good security-boundary test). Renders
-  `dashboard/payment_page.html` with `due` and `stripe_api_key` (module-level
+  `dashboard/payment_page.html` with `due` only (module-level
   `stripe.api_key = settings.STRIPE_SECRET_KEY` set once at import time, line 359 —
   **note this means changing `STRIPE_SECRET_KEY` via `override_settings` mid-test-suite
   won't retroactively update `stripe.api_key`** unless the module is reloaded or the
